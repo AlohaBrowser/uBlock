@@ -38,8 +38,15 @@ import µb from './background.js';
 
 /******************************************************************************/
 
-const contentScriptRegisterer = new (class {
-    constructor() {
+// One registerer per world (Aloha port): `world` 'MAIN' registers into the page's own world, which the native
+// contentScripts.register maps to WKContentWorld.page; no world means uBO's isolated world.
+// The native side keeps every registration and checks each one at every navigation report: keep only the hostnames
+// used last (Map order = least recently used first). An evicted host registers again at its next load.
+const MAX_REGISTERED_HOSTNAMES = 100;
+
+class ContentScriptRegisterer {
+    constructor(world) {
+        this.world = world;
         this.hostnameToDetails = new Map();
     }
     register(hostname, code) {
@@ -47,25 +54,40 @@ const contentScriptRegisterer = new (class {
         if ( hostname === '' ) { return false; }
         const details = this.hostnameToDetails.get(hostname);
         if ( details !== undefined ) {
+            this.hostnameToDetails.delete(hostname);
             if ( code === details.code ) {
+                this.hostnameToDetails.set(hostname, details);
                 return details.handle instanceof Promise === false;
             }
-            details.handle.unregister();
-            this.hostnameToDetails.delete(hostname);
+            this.unregisterHandle(details.handle);
         }
-        const promise = browser.contentScripts.register({
+        const options = {
             js: [ { code } ],
             allFrames: true,
             matches: [ `*://*.${hostname}/*` ],
             matchAboutBlank: true,
             runAt: 'document_start',
-        }).then(handle => {
-            this.hostnameToDetails.set(hostname, { handle, code });
+        };
+        if ( this.world ) { options.world = this.world; }
+        // A reset, an unregister or a newer registration can replace this entry before the native side answers:
+        // the answer then must neither come back into the map nor stay registered.
+        const entry = { handle: undefined, code };
+        entry.handle = browser.contentScripts.register(options).then(handle => {
+            if ( this.hostnameToDetails.get(hostname) !== entry ) {
+                this.unregisterHandle(handle);
+                return;
+            }
+            entry.handle = handle;
             return handle;
         }).catch(( ) => {
-            this.hostnameToDetails.delete(hostname);
+            if ( this.hostnameToDetails.get(hostname) === entry ) {
+                this.hostnameToDetails.delete(hostname);
+            }
         });
-        this.hostnameToDetails.set(hostname, { handle: promise, code });
+        this.hostnameToDetails.set(hostname, entry);
+        while ( this.hostnameToDetails.size > MAX_REGISTERED_HOSTNAMES ) {
+            this.unregister(this.hostnameToDetails.keys().next().value);
+        }
         return false;
     }
     unregister(hostname) {
@@ -93,16 +115,78 @@ const contentScriptRegisterer = new (class {
         }
         this.hostnameToDetails.clear();
     }
+    // The native side keeps every handle it hands out (with the code it registered) until the handle is disposed:
+    // dispose it once its unregistration is done, not before, or the unregistration would find no handle.
     unregisterHandle(handle) {
         if ( handle instanceof Promise ) {
-            handle.then(handle => {
-                if ( handle ) { handle.unregister(); }
-            });
-        } else {
-            handle.unregister();
+            handle.then(handle => this.unregisterHandle(handle));
+            return;
         }
+        if ( Boolean(handle) === false ) { return; }
+        handle.unregister().then(( ) => {
+            handle.dispose();
+        }).catch(( ) => {
+        });
     }
-})();
+}
+
+// Allowlist entries narrower than a host (an exact URL, `host/path*`, a `/regex/`) are decided per page, by
+// µb.getNetFilteringSwitch, but a registration covers every page of its host. The registered code checks those
+// entries itself, against the page's URL, before anything runs: an allowlisted page of a registered host gets
+// no scriptlets, as it gets no injectNow. Plain-hostname entries need no check: an allowlisted host never
+// reaches injectNow, so it is never registered. Adding an entry or replacing the list resets the registrations it
+// affects; removing an entry leaves the old check in place until the host's next injectNow registers code checked
+// against the new list (its executeScript covers that load).
+const perPageAllowlistGuard = hostname => {
+    const exact = [];
+    const patterns = [];
+    const collect = bucket => {
+        if ( Array.isArray(bucket) === false ) { return; }
+        for ( const directive of bucket ) {
+            // Classified and transposed as ublock.js's matchDirective does.
+            if ( directive.includes('/') === false ) { continue; }
+            if ( directive.startsWith('/') === false && directive.includes('*') === false ) {
+                exact.push(directive);
+            } else if ( directive.startsWith('/') && directive.endsWith('/') ) {
+                patterns.push(directive.slice(1, -1));
+            } else {
+                patterns.push(
+                    directive.replace(/[-\/\\^$+?.()|[\]{}]/g, '\\$&').replace(/\*/g, '.*')
+                );
+            }
+        }
+    };
+    let key = hostname;
+    for (;;) {
+        collect(µb.netWhitelist.get(key));
+        const pos = key.indexOf('.');
+        if ( pos === -1 ) { break; }
+        key = key.slice(pos + 1);
+    }
+    collect(µb.netWhitelist.get('//'));
+    if ( exact.length === 0 && patterns.length === 0 ) { return ''; }
+    return [
+        '(( ) => {',
+        'let url = self.location.href;',
+        'try { url = self.top.location.href; } catch { }',
+        `if ( ${JSON.stringify(exact)}.includes(url) ) { return true; }`,
+        `return ${JSON.stringify(patterns)}.some(re => {`,
+        'try { return new RegExp(re).test(url); } catch { return false; }',
+        '});',
+        '})()',
+    ].join('\n');
+};
+
+// The code to register for `hostname`: as is, or behind the per-page allowlist check.
+const guardedForRegistration = (hostname, code) => {
+    const guard = perPageAllowlistGuard(hostname);
+    if ( guard === '' ) { return code; }
+    return `if ( ${guard} === false ) {\n${code}\n}\n`;
+};
+
+const contentScriptRegisterer = new ContentScriptRegisterer();
+const mainWorldScriptRegisterer = new ContentScriptRegisterer('MAIN');
+const scriptRegisterers = [ contentScriptRegisterer, mainWorldScriptRegisterer ];
 
 /******************************************************************************/
 
@@ -228,9 +312,14 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
                 const direction = msg.direction || 0;
                 if ( direction > 0 ) { return; }
                 if ( direction >= 0 && msg.hostname ) {
-                    return contentScriptRegisterer.flush(msg.hostname);
+                    for ( const registerer of scriptRegisterers ) {
+                        registerer.flush(msg.hostname);
+                    }
+                    return;
                 }
-                contentScriptRegisterer.reset();
+                for ( const registerer of scriptRegisterers ) {
+                    registerer.reset();
+                }
                 break;
             }
             case 'hiddenSettingsChanged':
@@ -276,7 +365,9 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
 
     clearCache() {
         this.scriptletCache.reset();
-        contentScriptRegisterer.reset();
+        for ( const registerer of scriptRegisterers ) {
+            registerer.reset();
+        }
     }
 
     retrieve(request) {
@@ -380,7 +471,9 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
             entity: entityFromDomain(domain),
         });
         if ( scriptletDetails === undefined ) {
-            contentScriptRegisterer.unregister(hostname);
+            for ( const registerer of scriptRegisterers ) {
+                registerer.unregister(hostname);
+            }
             return;
         }
         if ( Boolean(scriptletDetails.code) === false ) {
@@ -399,16 +492,33 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
             isolatedWorldCode = 'debugger\n\n' + isolatedWorldCode;
         }
 
-        // NOTE: uBO normally registers scriptlets DECLARATIVELY via
-        // `contentScriptRegisterer.register` (browser.contentScripts.register) and
-        // skips the manual executeScript once registration resolves. Our WKWebView
-        // port's declarative content-script path does NOT run scriptlets in the page
-        // main world, so the anti-adblock defusers never reached the site. We
-        // therefore ALWAYS inject explicitly via executeScript. Duplicate execution
-        // across the multiple injectNow calls per load is prevented in-page by the
-        // `uBO_scriptletsInjected` / `uBO_isolatedScriptlets` guards in each injector.
+        // Declarative registration first (Aloha port): browser.contentScripts.register
+        // becomes a WKUserScript at document start, main-world code in the page's own
+        // world. uBO hears of a navigation while it is still provisional, so the
+        // registration usually lands before the document exists and the injector runs
+        // at document start instead of ~0.6 s into the load. The main-world injector
+        // (vAPI.scriptletsInjector) still hands the scriptlets to the page as a blob:
+        // <script>: they run once that script is fetched, which a page CSP without
+        // `blob:` in script-src can still refuse, and an inline <head> script in the
+        // first chunk can still run before them. A defuser that waits for its target
+        // (`ra onerror ... quitAfter`) is in place long before the target exists.
+        // The explicit executeScript below stays for the loads the registration
+        // misses (a document that already exists, a host's first load when the
+        // registration comes late). Duplicate execution is prevented in-page by the
+        // `uBO_scriptletsInjected` / `uBO_isolatedScriptlets` guards in each injector,
+        // so the registered code carries the same logger and debugger prefixes.
         // Main-world scriptlets → page main world (`world: 'MAIN'`, honoured by the
-        // native bridge, which also bypasses the page CSP); isolated → extension world.
+        // native bridge); isolated → extension world.
+        if ( mainWorldCode ) {
+            mainWorldScriptRegisterer.register(hostname, guardedForRegistration(hostname, mainWorldCode));
+        } else {
+            mainWorldScriptRegisterer.unregister(hostname);
+        }
+        if ( isolatedWorldCode ) {
+            contentScriptRegisterer.register(hostname, guardedForRegistration(hostname, isolatedWorldCode));
+        } else {
+            contentScriptRegisterer.unregister(hostname);
+        }
         if ( mainWorldCode ) {
             vAPI.tabs.executeScript(details.tabId, {
                 code: mainWorldCode,
