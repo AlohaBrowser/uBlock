@@ -2550,7 +2550,8 @@ builtinScriptlets.push({
 function removeAttr(
     rawToken = '',
     rawSelector = '',
-    behavior = ''
+    behavior = '',
+    ...varargs
 ) {
     if ( typeof rawToken !== 'string' ) { return; }
     if ( rawToken === '' ) { return; }
@@ -2564,6 +2565,14 @@ function removeAttr(
         safe.uboLog(logPrefix, `Target selector:\n\t${selector}`);
     }
     const asap = /\basap\b/.test(behavior);
+    // `quitAfter, sec` (backported from uBO 1.6x, Aloha port): keep watching the DOM for `sec` seconds, the way
+    // current filter lists expect when the scriptlet runs at document start, before the target node exists.
+    let quitAfter;
+    for ( let i = 0; i + 1 < varargs.length; i += 2 ) {
+        if ( varargs[i] !== 'quitAfter' ) { continue; }
+        const sec = parseFloat(varargs[i+1]);
+        if ( isNaN(sec) === false && sec > 0 ) { quitAfter = sec; }
+    }
     let timerId;
     const rmattrAsync = ( ) => {
         if ( timerId !== undefined ) { return; }
@@ -2571,6 +2580,13 @@ function removeAttr(
             timerId = undefined;
             rmattr();
         }, { timeout: 17 });
+    };
+    const rmattrNode = node => {
+        for ( const attr of tokens ) {
+            if ( node.hasAttribute(attr) === false ) { continue; }
+            node.removeAttribute(attr);
+            safe.uboLog(logPrefix, `Removed attribute '${attr}'`);
+        }
     };
     const rmattr = ( ) => {
         if ( timerId !== undefined ) {
@@ -2603,11 +2619,32 @@ function removeAttr(
             }
         }
         if ( skip ) { return; }
-        asap ? rmattr() : rmattrAsync();
+        if ( asap === false || quitAfter === undefined ) {
+            asap ? rmattr() : rmattrAsync();
+            return;
+        }
+        // asap with quitAfter (Aloha port; upstream re-runs rmattr() on the whole document here): look only at the
+        // nodes the batch added and the attributes it changed, as the observer stays on for up to `quitAfter` seconds. A selector this engine rejects throws
+        // here as in rmattr(): the batch is skipped quietly, as rmattr() skips it.
+        try {
+            for ( const { addedNodes } of mutations ) {
+                for ( const node of addedNodes ) {
+                    if ( node.nodeType !== 1 ) { continue; }
+                    if ( node.matches(selector) ) { rmattrNode(node); }
+                    if ( node.childElementCount ) {
+                        for ( const child of node.querySelectorAll(selector) ) { rmattrNode(child); }
+                    }
+                }
+            }
+            for ( const { type, target } of mutations ) {
+                if ( type === 'attributes' && target.matches(selector) ) { rmattrNode(target); }
+            }
+        } catch(ex) {
+        }
     };
     const start = ( ) => {
         rmattr();
-        if ( /\bstay\b/.test(behavior) === false ) { return; }
+        if ( /\bstay\b/.test(behavior) === false && quitAfter === undefined ) { return; }
         const observer = new MutationObserver(mutationHandler);
         observer.observe(document, {
             attributes: true,
@@ -2615,6 +2652,15 @@ function removeAttr(
             childList: true,
             subtree: true,
         });
+        if ( quitAfter !== undefined ) {
+            self.setTimeout(( ) => {
+                observer.disconnect();
+                if ( timerId !== undefined ) {
+                    safe.offIdle(timerId);
+                    timerId = undefined;
+                }
+            }, quitAfter * 1000);
+        }
     };
     runAt(( ) => { start(); }, behavior.split(/\s+/));
 }
