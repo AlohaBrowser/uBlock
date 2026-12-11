@@ -147,6 +147,41 @@ const initializeTabs = async ( ) => {
 // https://www.reddit.com/r/uBlockOrigin/comments/s7c9go/
 //   Abort suspending network requests when uBO is merely being installed.
 
+// Aloha port: rebuilds the redirect/scriptlet resources when the bundled scriptlets.js or uBO's version differs from
+// the one they were last built from, instead of on uBO version changes only (which this port never sees, see
+// onVersionReady). The fingerprint is checked before the selfie is read, so an app build that changes scriptlets.js
+// gets its own scriptlets. Only scriptlets.js is hashed: it is the one resource file the port edits. The redirect
+// resources (redirect-resources.js, web_accessible_resources/) change with uBO's version, which is in the fingerprint;
+// an edit to them alone would need them hashed here too.
+const RESOURCES_FINGERPRINT_KEY = 'alohaResourcesFingerprint';
+
+const invalidateResourcesSelfieOnChange = async ( ) => {
+    let fingerprint;
+    try {
+        const details = await io.fetchText(browser.runtime.getURL('') + '/assets/resources/scriptlets.js');
+        const text = details instanceof Object && typeof details.content === 'string' ? details.content : '';
+        if ( text !== '' ) {
+            let hash = 0x811c9dc5; // FNV-1a, 32 bits
+            for ( let i = 0; i < text.length; i++ ) {
+                hash ^= text.charCodeAt(i);
+                hash = Math.imul(hash, 0x01000193) >>> 0;
+            }
+            fingerprint = `${vAPI.app.version}:${text.length}:${hash.toString(16)}`;
+        }
+    } catch(ex) {
+        ubolog(ex);
+    }
+    const bin = await vAPI.storage.get(RESOURCES_FINGERPRINT_KEY);
+    const stored = bin instanceof Object ? bin[RESOURCES_FINGERPRINT_KEY] : undefined;
+    // An unreadable scriptlets.js gives no fingerprint: rebuild, as a stale selfie is the worse failure.
+    if ( fingerprint !== undefined && fingerprint === stored ) { return; }
+    await redirectEngine.invalidateResourcesSelfie(io);
+    if ( fingerprint !== undefined ) {
+        await vAPI.storage.set({ [RESOURCES_FINGERPRINT_KEY]: fingerprint });
+    }
+    ubolog(`Resources selfie invalidated (fingerprint ${stored} -> ${fingerprint})`);
+};
+
 const onVersionReady = async lastVersion => {
     lastVersionInt = vAPI.app.intFromVersion(lastVersion);
     thisVersionInt = vAPI.app.intFromVersion(vAPI.app.version);
@@ -160,6 +195,11 @@ const onVersionReady = async lastVersion => {
     // Special case: first installation
     if ( lastVersionInt === 0 ) {
         vAPI.net.unsuspend({ all: true, discard: true });
+        // Aloha port: the stored version is never read (see the `fetched` override below), so every launch looks
+        // like the first installation. Upstream invalidates the resources selfie only on an update, which here never
+        // happens: the scriptlets cached at the very first launch would stay forever, and a new app build's
+        // scriptlets.js would never reach an existing installation.
+        await invalidateResourcesSelfieOnChange();
         return;
     }
 

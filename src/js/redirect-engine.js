@@ -466,7 +466,7 @@ class RedirectEngine {
     }
 
     invalidateResourcesSelfie(storage) {
-        storage.remove(RESOURCES_SELFIE_NAME);
+        return storage.remove(RESOURCES_SELFIE_NAME);
     }
 }
 
