@@ -38,10 +38,8 @@ import µb from './background.js';
 
 /******************************************************************************/
 
-// One registerer per world (Aloha port): `world` 'MAIN' registers into the page's own world, which the native
-// contentScripts.register maps to WKContentWorld.page; no world means uBO's isolated world.
-// The native side keeps every registration and checks each one at every navigation report: keep only the hostnames
-// used last (Map order = least recently used first). An evicted host registers again at its next load.
+// Aloha port: one registerer per world ('MAIN' -> WKContentWorld.page). The native side checks every registration at
+// every navigation report, so only the hostnames used last are kept (Map order = LRU); an evicted host re-registers.
 const MAX_REGISTERED_HOSTNAMES = 100;
 
 class ContentScriptRegisterer {
@@ -130,13 +128,8 @@ class ContentScriptRegisterer {
     }
 }
 
-// Allowlist entries narrower than a host (an exact URL, `host/path*`, a `/regex/`) are decided per page, by
-// µb.getNetFilteringSwitch, but a registration covers every page of its host. The registered code checks those
-// entries itself, against the page's URL, before anything runs: an allowlisted page of a registered host gets
-// no scriptlets, as it gets no injectNow. Plain-hostname entries need no check: an allowlisted host never
-// reaches injectNow, so it is never registered. Adding an entry or replacing the list resets the registrations it
-// affects; removing an entry leaves the old check in place until the host's next injectNow registers code checked
-// against the new list (its executeScript covers that load).
+// A registration covers every page of its host, but allowlist entries narrower than a host (exact URL, `host/path*`,
+// `/regex/`) are decided per page: the registered code checks them against the page URL before anything runs.
 const perPageAllowlistGuard = hostname => {
     const exact = [];
     const patterns = [];
@@ -492,23 +485,8 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
             isolatedWorldCode = 'debugger\n\n' + isolatedWorldCode;
         }
 
-        // Declarative registration first (Aloha port): browser.contentScripts.register
-        // becomes a WKUserScript at document start, main-world code in the page's own
-        // world. uBO hears of a navigation while it is still provisional, so the
-        // registration usually lands before the document exists and the injector runs
-        // at document start instead of ~0.6 s into the load. The main-world injector
-        // (vAPI.scriptletsInjector) still hands the scriptlets to the page as a blob:
-        // <script>: they run once that script is fetched, which a page CSP without
-        // `blob:` in script-src can still refuse, and an inline <head> script in the
-        // first chunk can still run before them. A defuser that waits for its target
-        // (`ra onerror ... quitAfter`) is in place long before the target exists.
-        // The explicit executeScript below stays for the loads the registration
-        // misses (a document that already exists, a host's first load when the
-        // registration comes late). Duplicate execution is prevented in-page by the
-        // `uBO_scriptletsInjected` / `uBO_isolatedScriptlets` guards in each injector,
-        // so the registered code carries the same logger and debugger prefixes.
-        // Main-world scriptlets → page main world (`world: 'MAIN'`, honoured by the
-        // native bridge); isolated → extension world.
+        // Aloha port: registered code becomes a WKUserScript at document start; executeScript below covers the loads
+        // the registration misses. The injectors' in-page guards keep the scriptlets from running twice.
         if ( mainWorldCode ) {
             mainWorldScriptRegisterer.register(hostname, guardedForRegistration(hostname, mainWorldCode));
         } else {

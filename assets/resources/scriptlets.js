@@ -2565,8 +2565,8 @@ function removeAttr(
         safe.uboLog(logPrefix, `Target selector:\n\t${selector}`);
     }
     const asap = /\basap\b/.test(behavior);
-    // `quitAfter, sec` (backported from uBO 1.6x, Aloha port): keep watching the DOM for `sec` seconds, the way
-    // current filter lists expect when the scriptlet runs at document start, before the target node exists.
+    // Aloha port of uBO 1.6x `quitAfter, sec`: keep watching the DOM for `sec` seconds, as current lists expect from
+    // a scriptlet that runs at document start, before its target exists.
     let quitAfter;
     for ( let i = 0; i + 1 < varargs.length; i += 2 ) {
         if ( varargs[i] !== 'quitAfter' ) { continue; }
@@ -2623,9 +2623,8 @@ function removeAttr(
             asap ? rmattr() : rmattrAsync();
             return;
         }
-        // asap with quitAfter (Aloha port; upstream re-runs rmattr() on the whole document here): look only at the
-        // nodes the batch added and the attributes it changed, as the observer stays on for up to `quitAfter` seconds. A selector this engine rejects throws
-        // here as in rmattr(): the batch is skipped quietly, as rmattr() skips it.
+        // Upstream re-runs rmattr() on the whole document; only the batch's added nodes and changed attributes are
+        // checked here, as the observer stays on. A selector the engine rejects skips the batch, as in rmattr().
         try {
             for ( const { addedNodes } of mutations ) {
                 for ( const node of addedNodes ) {

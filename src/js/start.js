@@ -147,12 +147,8 @@ const initializeTabs = async ( ) => {
 // https://www.reddit.com/r/uBlockOrigin/comments/s7c9go/
 //   Abort suspending network requests when uBO is merely being installed.
 
-// Aloha port: rebuilds the redirect/scriptlet resources when the bundled scriptlets.js or uBO's version differs from
-// the one they were last built from, instead of on uBO version changes only (which this port never sees, see
-// onVersionReady). The fingerprint is checked before the selfie is read, so an app build that changes scriptlets.js
-// gets its own scriptlets. Only scriptlets.js is hashed: it is the one resource file the port edits. The redirect
-// resources (redirect-resources.js, web_accessible_resources/) change with uBO's version, which is in the fingerprint;
-// an edit to them alone would need them hashed here too.
+// Aloha port: rebuild the resources selfie when the bundled scriptlets.js or uBO's version changes. Only
+// scriptlets.js is hashed: an edit to the redirect resources alone would need them hashed here too.
 const RESOURCES_FINGERPRINT_KEY = 'alohaResourcesFingerprint';
 
 const invalidateResourcesSelfieOnChange = async ( ) => {
@@ -195,10 +191,8 @@ const onVersionReady = async lastVersion => {
     // Special case: first installation
     if ( lastVersionInt === 0 ) {
         vAPI.net.unsuspend({ all: true, discard: true });
-        // Aloha port: the stored version is never read (see the `fetched` override below), so every launch looks
-        // like the first installation. Upstream invalidates the resources selfie only on an update, which here never
-        // happens: the scriptlets cached at the very first launch would stay forever, and a new app build's
-        // scriptlets.js would never reach an existing installation.
+        // Aloha port: the stored version is never read, so every launch takes this branch and upstream's update-time
+        // invalidation never runs; without this the first launch's scriptlets would be used forever.
         await invalidateResourcesSelfieOnChange();
         return;
     }
